@@ -1,0 +1,109 @@
+diff --git a/cmake/hip_backend.cmake b/cmake/hip_backend.cmake
+index c73da8f..71f2115 100644
+--- a/cmake/hip_backend.cmake
++++ b/cmake/hip_backend.cmake
+@@ -16,7 +16,7 @@ set(_strata_hip_community gfx1101 gfx1200)
+ set(_strata_hip_unvalidated gfx1010 gfx1011 gfx1012 gfx1102 gfx1103 gfx1030 gfx1031 gfx1034 gfx1150)   # gfx1103: Radeon 780M iGPU, opt-in, portable kernels (no WMMA)
+ # gfx908 (AMD Instinct MI100, CDNA1) is wave64, not wave32: it runs through the hip_compat layer's logical-32-lane
+ # half-wavefront warp mapping (see hip_compat/intrinsics.hpp). Experimental; validated on a 4x MI100 box.
+-set(_strata_hip_wave64 gfx908)
++set(_strata_hip_wave64 gfx908 gfx906)   # gfx906 (MI50 / MI60 / Radeon Pro VII, Vega 20): same wave64 compat path
+ # CMake hands HIP a ';' list, but a -DCMAKE_HIP_ARCHITECTURES typed by hand (or ROCm's own Windows tooling) may use
+ # spaces, which foreach(IN LISTS) would otherwise treat as one element.
+ string(REPLACE " " ";" _strata_hip_norm "${CMAKE_HIP_ARCHITECTURES}")
+diff --git a/include/strata/hip_compat/intrinsics.hpp b/include/strata/hip_compat/intrinsics.hpp
+index a653f1f..d96ee73 100644
+--- a/include/strata/hip_compat/intrinsics.hpp
++++ b/include/strata/hip_compat/intrinsics.hpp
+@@ -27,7 +27,8 @@ __device__ __forceinline__ int dp4a(int a, int b, int c) {
+     // RDNA2 has no sudot4 (that is gfx11+), but it has the plain signed v_dot4_i32_i8 (dot1-insts): the same
+     // signed x signed byte products accumulated modulo 2^32, no clamp. CDNA1 gfx908 (MI100) has the same builtin.
+     return __builtin_amdgcn_sdot4(a, b, c, false);
+-#elif defined(__gfx908__) && __has_builtin(__builtin_amdgcn_sdot4)
++#elif (defined(__gfx908__) || defined(__gfx906__)) && __has_builtin(__builtin_amdgcn_sdot4)
++    // (gfx906, Vega 20: the same v_dot4_i32_i8, dot1-insts)
+     // CDNA1 (MI100): v_dot4_i32_i8, the same signed dot4 the wave64 compat layer relies on.
+     return __builtin_amdgcn_sdot4(a, b, c, false);
+ #elif defined(__gfx1012__) && !defined(STRATA_GFX1012_PORTABLE_DOT)
+diff --git a/maya.py b/maya.py
+index 10aa146..0aaa5a9 100755
+--- a/maya.py
++++ b/maya.py
+@@ -96,7 +96,7 @@ HIP_ARCHS = ("gfx1100", "gfx1201", "gfx1151")        # Maya also supports Strix
+ HIP_ARCHS_UNVALIDATED = ("gfx1030",)               # RDNA 2 (RX 6800 / 6900, Radeon PRO V620 / W6800), experimental: not
+                                                    # validated on a card; no matrix cores, the portable kernels; compiled
+                                                    # only when such a GPU is chosen
+-HIP_ARCHS_WAVE64 = ("gfx908",)                      # CDNA 1 (AMD Instinct MI100): wave64, runs through the hip_compat
++HIP_ARCHS_WAVE64 = ("gfx908", "gfx906")                      # CDNA 1 (AMD Instinct MI100): wave64, runs through the hip_compat
+                                                    # layer's logical-32-lane half-wavefront warp mapping; experimental
+ PY_PACKAGES = list(S.PY_PACKAGES)                  # (pillow: pictures in formats other than JPEG/PNG/BMP/GIF)
+ CONTEXTS = [8192, 32768, 65536, 131072]
+diff --git a/src/ds4/ds4_engram_io.hpp b/src/ds4/ds4_engram_io.hpp
+index ef9e094..9cf8125 100644
+--- a/src/ds4/ds4_engram_io.hpp
++++ b/src/ds4/ds4_engram_io.hpp
+@@ -7,6 +7,9 @@
+ // first.  A bounded row cache (clock eviction) keeps rows already fetched: a row that recurs (the same n-gram again,
+ // in the prompt or later) is a copy, not a read.  The rows are the file's bytes either way, so the output is the same.
+ #pragma once
++#if !defined(_WIN32)
++#include <fcntl.h>
++#endif
+ 
+ #include "ds4_os.hpp"
+ 
+@@ -297,7 +300,16 @@ private:
+         }
+         auto fd = [&](int file) {
+             if (file < 0 || file >= (int) fds.size()) return os::kBadFd;
+-            if (fds[(size_t) file] == os::kBadFd) fds[(size_t) file] = os::open_ro(paths_[(size_t) file]);
++            if (fds[(size_t) file] == os::kBadFd) {
++                fds[(size_t) file] = os::open_ro(paths_[(size_t) file]);
++#if !defined(_WIN32)
++                // (strata-ab, gfx906 box with 62 GiB: a row is ~1-2 KB at a hashed offset, so the kernel's readahead
++                //  window of a buffered read is ~all waste that pushes the CPU lane's experts out of the page cache -
++                //  no readahead on this reader's descriptors; DS4_EG_RANDOM=0: as before)
++                static const bool eg_random = std::getenv("DS4_EG_RANDOM") == nullptr || std::atoi(std::getenv("DS4_EG_RANDOM")) != 0;
++                if (eg_random && fds[(size_t) file] != os::kBadFd) (void) posix_fadvise(fds[(size_t) file], 0, 0, POSIX_FADV_RANDOM);
++#endif
++            }
+             return fds[(size_t) file];
+         };
+         const os::fd_t f = fd(r.file);
+diff --git a/tools/ds4/pack_gguf.py b/tools/ds4/pack_gguf.py
+index 889630f..38d5710 100644
+--- a/tools/ds4/pack_gguf.py
++++ b/tools/ds4/pack_gguf.py
+@@ -368,6 +368,11 @@ def main() -> int:
+     ap.add_argument("--out", help="default: <model>/maya-ds4")
+     ap.add_argument("--vision", help="vision_pack.py's folder (default: <model>/../vision; taken when it is there)")
+     ap.add_argument("--drafter", help="the DSpark drafter's .json (drafter_pack.py's; default <model>/../dspark/dspark.json)")
++    ap.add_argument("--partial-split", action="store_true", help="with --engram: accept a split whose Engram-only "
++                    "shards are not here (strata-ab: Maya-XS shards 1-3 + ISTA-DASLab's IQ4_NL Engram)")
++    ap.add_argument("--engram-meta", help="a GGUF of the same model whose metadata carries the Engram's hash parameters "
++                    "(llama.cpp's ple.* / engram.*), for a quant whose shards leave them out (ISTA-DASLab's GSQ-RCO sets: "
++                    "unsloth's 5.8 MB UD-Q8_K_XL shard 1); as Strata's tools/dsv41/pack_gguf.py (strata-ab port)")
+     ap.add_argument("--engram", help="the folder of the Engram tables' GGUF set, for a quant that leaves them out "
+                                      "(default: <model>/../Engram, when it is whole)")
+     ap.add_argument("--shards", nargs="+", help="the GGUF's files in --model (default: every .gguf there - one "
+@@ -387,12 +392,20 @@ def main() -> int:
+     if kv is None or kv["general.architecture"] not in ("deepseek41",):
+         raise SystemExit("%s: not a DeepSeek-V4.1 GGUF (architecture %r)" % (model, kv and kv.get("general.architecture")))
+     split = int(kv.get("split.count", 1))
++    if a.partial_split and a.engram and split > len(gs):   # (strata-ab: a Maya quant's Engram-only shards left out,
++        print("%d of the %d shards: the missing ones are taken as the Engram tables' (from --engram)" % (len(gs), split))
++        split = len(gs)                                     #  the tables come from --engram; every table is checked below)
+     if split != len(gs):
+         counts = sorted({m.group(1) for m in (re.search(r"-of-(\d{5})\.gguf$", p.name) for p in shards) if m})
+         raise SystemExit("%s: %d of the %d shards are here" % (model, len(shards), split) if len(counts) < 2 else
+                          "%s: the shards of more than one GGUF split (-of-%s): name the model's own with --shards" %
+                          (model, ", -of-".join(counts)))
+     newer_keys(gs, kv)
++    if a.engram_meta:   # (strata-ab: Strata 0.2.4's --engram-meta, for the IST-DAS sets)
++        mg = Gguf(pathlib.Path(a.engram_meta).expanduser().resolve())
++        for k, v in mg.kv.items():
++            if ".engram." in k or ".ple." in k or k.endswith(".embedding_length_per_layer_input") or ".dspark." in k:
++                kv.setdefault(k, v)   # (.dspark.: the drafter's geometry, which the IST-DAS shards leave out too)
+     ple_to_engram(kv)
+     for g in gs:
+         split_ple(g, kv)

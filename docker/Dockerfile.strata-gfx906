@@ -1,0 +1,30 @@
+# Strata (github.com/Niko1221/Strata) for 2x MI50 (gfx906, wave64): the opt-in HIP build of docs/AMD_HIP.md
+# "gfx906 (Instinct MI50 / MI60, Radeon VII): wave64, built from source" (-DSTRATA_HIP_GFX906=ON, not STRATA_ENABLE_HIP).
+# Base = the ROCm 7.14 gfx906 image the mi50-vllm-lab vLLM images are built on (mixa3607/ML-gfx906 lineage; its
+# rocBLAS/hipBLAS carry gfx906 kernels). Build context = the Strata checkout:
+#   docker build --progress=plain -f /root/strata-ab/build/Dockerfile.gfx906 -t strata-gfx906:<ver> /root/strata-ab/src/Strata
+# Run: --device=/dev/kfd --device=/dev/dri --group-add 992 --group-add 44 --ipc=host --ulimit memlock=-1
+ARG BASE=mixa3607/pytorch-gfx906:v2.13.0-rocm-7.14
+FROM ${BASE}
+ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential unzip curl ca-certificates python3-venv \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . .
+# server + tools (requirements.txt) and the pinned cmake/ninja (requirements-build.txt), as setup.py installs them
+RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir -r requirements.txt -r requirements-build.txt
+# llama.cpp at the commit setup.py pins (LLAMA_CPP_COMMIT, = third_party/ggml/VERSION.txt), unpacked as setup.py does
+ARG LLAMA_CPP_COMMIT=3cf03257f219afbe7334045ff7c6a06ac68c627d
+RUN curl -fsSL -o /tmp/llama.zip https://github.com/ggml-org/llama.cpp/archive/${LLAMA_CPP_COMMIT}.zip \
+    && unzip -q /tmp/llama.zip -d /tmp/llama -x '*/tools/ui/*' \
+    && mv /tmp/llama/llama.cpp-${LLAMA_CPP_COMMIT} third_party/llama.cpp && rm -rf /tmp/llama /tmp/llama.zip
+# JOBS < nproc: the vLLM server keeps serving on this box while the engine compiles
+ARG JOBS=8
+# extra HIP compiler flags, e.g. "-mllvm -amdgpu-sched-strategy=max-ilp" (mixa3607's Strata preset: +2-8% claimed)
+ARG HIP_FLAGS=""
+RUN /venv/bin/cmake -S . -B build-906 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MAKE_PROGRAM=/venv/bin/ninja \
+        -DSTRATA_HIP_GFX906=ON -DCMAKE_HIP_ARCHITECTURES=gfx906 -DSTRATA_GGML_DIR=/src/third_party/llama.cpp \
+        -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
+        "-DCMAKE_HIP_FLAGS=${HIP_FLAGS}" \
+    && /venv/bin/ninja -C build-906 -j ${JOBS} strata
+ENV PATH=/venv/bin:$PATH

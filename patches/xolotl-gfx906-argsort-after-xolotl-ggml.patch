@@ -1,0 +1,11 @@
+--- a/third_party/llama.cpp/ggml/src/ggml-cuda/argsort.cu	2026-10-22 10:47:16.088416261 +0000
++++ b/third_party/llama.cpp/ggml/src/ggml-cuda/argsort.cu	2026-10-22 10:47:16.086416267 +0000
+@@ -298,7 +298,7 @@
+         unsigned long long m = best;
+ #pragma unroll
+         for (int off = 16; off > 0; off >>= 1) {
+-            const unsigned long long o = __shfl_xor_sync(0xFFFFFFFFu, m, off);
++            const unsigned long long o = __shfl_xor_sync(0xFFFFFFFFu, m, off, 32);
+             m = o < m ? o : m;
+         }
+         const int col = (int) (m & 0xFFFFFFFFull);

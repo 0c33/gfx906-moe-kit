@@ -1,0 +1,88 @@
+diff --git a/ggml/src/ggml-cuda/fwht-gate-body.cuh b/ggml/src/ggml-cuda/fwht-gate-body.cuh
+index 71fc8b9d1..1cc874a80 100644
+--- a/ggml/src/ggml-cuda/fwht-gate-body.cuh
++++ b/ggml/src/ggml-cuda/fwht-gate-body.cuh
+@@ -16,7 +16,7 @@ struct fwht_gate_args {
+ template <int N>
+ static __device__ __forceinline__ void fwht_gate_row(const float * row, const int64_t r, const int lane,
+                                                      const fwht_gate_args & a) {
+-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
++    constexpr int warp_size = WARP_SIZE;   // logical warp (gfx906 wave64: two rows per wavefront, one per half)
+     static_assert(warp_size == QK8_1, "a q8_1 block per register index");
+     static constexpr int el_w = N / warp_size;
+     float reg[el_w];
+diff --git a/ggml/src/ggml-cuda/fwht-sr.cuh b/ggml/src/ggml-cuda/fwht-sr.cuh
+index d626a4dea..e32c1d4e2 100644
+--- a/ggml/src/ggml-cuda/fwht-sr.cuh
++++ b/ggml/src/ggml-cuda/fwht-sr.cuh
+@@ -17,7 +17,7 @@ struct fwht_set_rows_args {
+ template <int N, typename B>
+ static __device__ __forceinline__ void fwht_set_rows_body(const fwht_set_rows_args & a, const int64_t r, const int lane) {
+     const int64_t n_rows = a.n_rows;
+-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
++    constexpr int warp_size = WARP_SIZE;   // logical warp (gfx906 wave64: two rows per wavefront, one per half)
+     static_assert(warp_size == 32 && N % 32 == 0, "a block per register index");
+ 
+     if (r >= n_rows) {
+diff --git a/ggml/src/ggml-cuda/fwht.cu b/ggml/src/ggml-cuda/fwht.cu
+index f47cca62c..df5208eaf 100644
+--- a/ggml/src/ggml-cuda/fwht.cu
++++ b/ggml/src/ggml-cuda/fwht.cu
+@@ -331,7 +331,7 @@ static fwht_gate_args fwht_gate_args_of(const ggml_tensor * gate, ggml_tensor *
+ void ggml_cuda_fwht_gate_launch(const float * rows, int64_t n_rows, const fwht_gate_args & a, cudaStream_t stream) {
+     const int rows_per_block = 4;
+     const dim3 grid((n_rows + rows_per_block - 1) / rows_per_block, 1, 1);
+-    const dim3 block(ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size, rows_per_block, 1);
++    const dim3 block(WARP_SIZE, rows_per_block, 1);   // the body works on logical 32-lane warps
+     fwht_gate_cuda<64><<<grid, block, 0, stream>>>(rows, a, n_rows);
+ }
+ 
+@@ -458,7 +458,7 @@ int ggml_cuda_try_fuse_fwht_set_rows(ggml_backend_cuda_context & ctx, ggml_cgrap
+     const int64_t dst_row_blocks = sr->nb[1] / ggml_type_size(sr->type);
+     const int rows_per_block = 4;
+     const dim3 grid((n_rows + rows_per_block - 1) / rows_per_block, 1, 1);
+-    const dim3 block(ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size, rows_per_block, 1);
++    const dim3 block(WARP_SIZE, rows_per_block, 1);   // the body works on logical 32-lane warps
+     fwht_set_rows_args a;
+     a.src = (const float *) rows->data; a.idx = (const int64_t *) sr->src[1]->data; a.dst = sr->data;
+     a.rows_per_set = rows_per_set; a.dst_row_blocks = dst_row_blocks; a.n_rows = n_rows; a.scale = 1.0f / sqrtf(64.0f);
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 2891836af..b251b4796 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1585,6 +1585,9 @@ static __global__ void mul_mat_vec_q_moe_grouped_half(
+         const float up_min, const float up_max, const float gate_min, const float gate_max) {
+     constexpr int c_ncols = MOE_GROUP_COLS;
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
++#if defined(GGML_USE_HIP) && (defined(__GFX9__) || defined(__GFX8__))
++    NO_DEVICE_CODE;   // wave64 (gfx906): the host gate (warp_size == 32) never launches it
++#else
+     static_assert(warp_size == 32, "a half-warp is 16 lanes");
+     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+@@ -1702,6 +1705,7 @@ static __global__ void mul_mat_vec_q_moe_grouped_half(
+     if constexpr (!has_clamp) {
+         GGML_UNUSED_VARS(up_min, up_max, gate_min, gate_max);
+     }
++#endif // wave64
+ }
+ 
+ // the down products of the grouped entries with `lanes` lanes per weight row (Strata's sub-warp rows: K = 640 is 40 chunks
+@@ -1716,6 +1720,9 @@ static __global__ void mul_mat_vec_q_moe_grouped_sub(
+         const uint32_t stride_channel_y, const uint32_t stride_channel_dst) {
+     constexpr int c_ncols = MOE_GROUP_COLS;
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
++#if defined(GGML_USE_HIP) && (defined(__GFX9__) || defined(__GFX8__))
++    NO_DEVICE_CODE;   // wave64 (gfx906): the host gate (warp_size == 32) never launches it
++#else
+     static_assert(warp_size == 32 && 32 % lanes == 0, "lanes divide a warp of 32");
+     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+@@ -1769,6 +1776,7 @@ static __global__ void mul_mat_vec_q_moe_grouped_sub(
+         }
+     }
+     ggml_cuda_pdl_lc();
++#endif // wave64
+ }
+ 
+ template<ggml_type type>

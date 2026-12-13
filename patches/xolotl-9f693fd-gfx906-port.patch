@@ -1,0 +1,120 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 622fc0d..5daeaed 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1556,7 +1556,9 @@ if(STRATA_NATIVE_EXPERTS)
+     # a template instance (mul_mat_q_case<T>) from the FIRST library on the line that has it - ggml-cuda.lib - so our
+     # smaller context reached code compiled for the larger one: heap corruption on the first prompt batch
+     # (0xC0000374).  GNU ld searches forward only and keeps our own copy.  Same define, same layout, either copy.
+-    if(GGML_CUDA_GRAPHS)
++    # strata-ab gfx906 port: ggml-hip defines GGML_CUDA_USE_GRAPHS under GGML_HIP_GRAPHS; the two MMQ copies must agree
++    # on ggml_backend_cuda_context's layout or the first prompt batch corrupts the heap (malloc(): invalid size)
++    if(GGML_CUDA_GRAPHS OR (GGML_HIP AND GGML_HIP_GRAPHS))
+       target_compile_definitions(strata_mmq PRIVATE GGML_CUDA_USE_GRAPHS)
+       target_compile_definitions(strata_mmq_w4a4 PRIVATE GGML_CUDA_USE_GRAPHS)
+     endif()
+@@ -1894,6 +1896,11 @@ if(STRATA_HIP_GFX906)
+     file(GLOB _strata_mmq_cu ${_strata_mmq}/*.cu ${_strata_mmq}/template-instances/*.cu)
+     list(APPEND _strata_cu ${_strata_mmq_cu})
+     target_compile_definitions(strata_mmq PRIVATE GGML_USE_HIP)
++    # strata-ab gfx906 port (= upstream Strata #3172): strata_mmq_w4a4 includes llama.cpp's common.cuh too; without
++    # GGML_USE_HIP it takes the CUDA vendor header (cuda.h, cuda_bf16.h: not found)
++    if(TARGET strata_mmq_w4a4)
++      target_compile_definitions(strata_mmq_w4a4 PRIVATE GGML_USE_HIP)
++    endif()
+   endif()
+   set_source_files_properties(${_strata_cu} PROPERTIES LANGUAGE HIP)
+ endif()
+diff --git a/include/strata/platform/hip_compat/cuda_profiler_api.h b/include/strata/platform/hip_compat/cuda_profiler_api.h
+new file mode 100644
+index 0000000..9de2d84
+--- /dev/null
++++ b/include/strata/platform/hip_compat/cuda_profiler_api.h
+@@ -0,0 +1,4 @@
++// strata-ab gfx906 port: the profiler API through HIP
++#pragma once
++#include <hip/hip_runtime_api.h>
++#include "strata_hip.h"
+diff --git a/include/strata/platform/hip_compat/strata_hip.h b/include/strata/platform/hip_compat/strata_hip.h
+index 05fdcd8..3ae6bef 100644
+--- a/include/strata/platform/hip_compat/strata_hip.h
++++ b/include/strata/platform/hip_compat/strata_hip.h
+@@ -108,6 +108,9 @@ inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, in
+ #define cudaMemcpyPeerAsync hipMemcpyPeerAsync
+ #define cudaMemcpyPeer hipMemcpyPeer
+ #define cudaDeviceDisablePeerAccess hipDeviceDisablePeerAccess
++// strata-ab gfx906 port: the profiler names the DeepSeek-V4.1 engine uses
++#define cudaProfilerStart hipProfilerStart
++#define cudaProfilerStop hipProfilerStop
+ #define cudaMemcpy2DAsync hipMemcpy2DAsync
+ #define cudaMemset hipMemset
+ #define cudaMemsetAsync hipMemsetAsync
+diff --git a/tools/ds4/cmake/ggml_cuda.cmake b/tools/ds4/cmake/ggml_cuda.cmake
+index 7897e7b..0097f1b 100644
+--- a/tools/ds4/cmake/ggml_cuda.cmake
++++ b/tools/ds4/cmake/ggml_cuda.cmake
+@@ -9,3 +9,13 @@ if(STRATA_GGML_CUDA)
+   # kernels per token run at launch-overhead speed (measured: 97 ms/token of attention, 2.1M cudaLaunchKernel)
+   set(GGML_CUDA_GRAPHS ON CACHE BOOL "" FORCE)
+ endif()
++
++# gfx906 port (strata-ab): ggml's HIP backend for the DS4/DS41 dense half (-DSTRATA_GGML_HIP=ON with
++# -DSTRATA_HIP_GFX906=ON). Same API as ggml-cuda (ggml_backend_cuda_init, ggml-cuda.h); target ggml-hip.
++option(STRATA_GGML_HIP "Build ggml's HIP backend too (the DS4/DS41 dense half on AMD gfx906)" OFF)
++if(STRATA_GGML_HIP)
++  set(GGML_HIP ON CACHE BOOL "" FORCE)
++  set(GGML_HIP_GRAPHS ON CACHE BOOL "" FORCE)
++  # ggml-hip refuses GGML_STATIC (-static link options inside ggml's directory; the libraries are static either way)
++  set(GGML_STATIC OFF CACHE BOOL "" FORCE)
++endif()
+diff --git a/tools/v41/engine/v41_engine.cmake b/tools/v41/engine/v41_engine.cmake
+index 6cdeb5e..fe1b434 100644
+--- a/tools/v41/engine/v41_engine.cmake
++++ b/tools/v41/engine/v41_engine.cmake
+@@ -23,6 +23,9 @@ if(TARGET ggml-cpu)
+     if(TARGET ggml-cuda)
+         target_link_libraries(ds41_dense PUBLIC ggml-cuda)
+         target_compile_definitions(ds41_dense PRIVATE DS41_HAVE_CUDA)
++    elseif(TARGET ggml-hip)   # gfx906 port: ggml-hip exports ggml-cuda's API
++        target_link_libraries(ds41_dense PUBLIC ggml-hip)
++        target_compile_definitions(ds41_dense PRIVATE DS41_HAVE_CUDA)
+     endif()
+     # opt-in: the activation rounding as ONE ggml op (GGML_OP_DSV41_FAKE_QUANT) instead of ds41_ops.hpp's stock-op
+     # composite.  Needs the llama.cpp tree patched with tools/v41/ggml/dsv41-fake-quant.patch (the tree is not tracked
+@@ -87,6 +90,9 @@ if(TARGET strata_kernels_cpu AND TARGET ggml-cpu)
+     if(TARGET CUDA::cudart AND TARGET strata_kernels)
+         # PTQ1_0 -> Q2_0 on the device (lossless): the prompt path's MMQ runs the ternary experts as Q2_0
+         add_library(ds41_transcode STATIC ${_v41_dir}/ds41_transcode.cu)
++        if(STRATA_HIP_GFX906)   # gfx906 port: the .cu through the HIP compat layer, as the root does for src/*.cu
++            set_source_files_properties(${_v41_dir}/ds41_transcode.cu PROPERTIES LANGUAGE HIP)
++        endif()
+         target_include_directories(ds41_transcode PUBLIC ${_v41_dir})
+         target_link_libraries(ds41_transcode PUBLIC CUDA::cudart)
+         add_library(ds41_moe_cuda STATIC ${_v41_dir}/ds41_moe.cpp)
+diff --git a/tools/v41/serve/ds41-engine-gfx906.sh b/tools/v41/serve/ds41-engine-gfx906.sh
+new file mode 100755
+index 0000000..47ea06b
+--- /dev/null
++++ b/tools/v41/serve/ds41-engine-gfx906.sh
+@@ -0,0 +1,21 @@
++#!/usr/bin/env bash
++# strata-ab: tools/v41/serve/ds41-engine.sh for the gfx906 port in Docker - the same engine defaults (DSpark sidecar,
++# lookup drafts, Q6_K dense re-quant, exact short turns), without the flock / systemd-run scope (the LXC's
++# gpu-tune/safe-run.sh watches the container instead) and with the sidecar path of this box.
++set -u
++cd "$(dirname "$0")/../../.."
++export GGML_NO_BACKTRACE=1
++export STRATA_NO_LARGEPAGES="${STRATA_NO_LARGEPAGES:-1}"
++export STRATA_SERVE_STEP_MAX="${STRATA_SERVE_STEP_MAX:-96}"
++export STRATA_SERVE_PASS_BIAS="${STRATA_SERVE_PASS_BIAS:-0}"
++export STRATA_SERVE_DSPARK="${STRATA_SERVE_DSPARK-/models/ds41-1017/V41-MTP-Vision-1017.Q2_K.gguf}"
++export STRATA_DSPARK_KEEP="${STRATA_DSPARK_KEEP:-$PWD/tools/v41/serve/dspark_expert_counts.txt:64}"
++export STRATA_DSPARK_DEPTH="${STRATA_DSPARK_DEPTH:-4}"
++export STRATA_DSPARK_CONF="${STRATA_DSPARK_CONF:-0.6}"
++export STRATA_SERVE_LOOKUP="${STRATA_SERVE_LOOKUP:-14}"
++export STRATA_SERVE_DSPARK_EVICT="${STRATA_SERVE_DSPARK_EVICT:-4096}"
++export STRATA_DENSE_REQUANT="${STRATA_DENSE_REQUANT-q6_K}"
++export STRATA_PRESTAGE_GIB="${STRATA_PRESTAGE_GIB:-1.5}"
++[ -n "${STRATA_PROMPT_BATCH:-}" ] && set -- "$@" --prompt-batch "$STRATA_PROMPT_BATCH"
++[ -z "$STRATA_SERVE_DSPARK" ] && unset STRATA_SERVE_DSPARK
++exec "${STRATA_BUILD_DIR:-$PWD/build-906}/ds41_generate" "$@"

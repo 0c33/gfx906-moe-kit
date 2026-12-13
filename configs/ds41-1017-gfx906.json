@@ -1,0 +1,23 @@
+{
+  "exe": "/xsrc/tools/v41/serve/ds41-engine-gfx906.sh",
+  "args": [
+    "-m", "/models/ds41-1017/v2/V41-XQ-1017.gguf",
+    "--backend", "cuda", "--experts", "gpu",
+    "--engram", "/models/ds41-1017-engram",
+    "--rank", "/models/ds41-1017/v2/rank-1017-085.bin",
+    "--ctx", "65536", "--stop", "1",
+    "--arena-adapt", "--kv-fp4",
+    "--route-bias", "0.5", "--route-bias-file", "0.3",
+    "--arena-gib", "40", "--prompt-batch", "4096",
+    "--remote-device", "1"
+  ],
+  "cwd": "/xsrc",
+  "tokenizer": "/models/ds41-1017/tokenizer",
+  "model_name": "deepseek-v4.1-flash-1017",
+  "log": "/logs/ds41-engine.log",
+  "host": "0.0.0.0",
+  "port": 8161,
+  "sampling": {"temperature": 1, "top_p": 0.95},
+  "reasoning_budget_tokens": 32768,
+  "env": {}
+}

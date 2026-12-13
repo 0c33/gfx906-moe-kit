@@ -1,0 +1,71 @@
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 06eb7c9..6a5a200 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1815,15 +1815,25 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     const int i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);
+     const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_all + 1);
++
++    // looped archs reuse the physical weights in extra cache slots (il >= n_layer_phys):
++    // split and offload the physical layers, so every slot lands on the device that holds
++    // the weights it reads. Plain archs keep exactly the old slot-based behaviour.
++    const int n_layer_phys = this->n_layer_phys();
++    const bool is_looped = n_layer_phys != n_layer_all;
++    const int i_gpu_start_phys = is_looped ? std::max(n_layer_phys + 1 - n_gpu_layers, 0) : i_gpu_start;
++    const int act_gpu_layers_phys = is_looped ? (devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_phys + 1)) : act_gpu_layers;
++
+     auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
+         const bool is_swa = il < n_layer_all && hparams.is_swa(il);
+-        if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
+-            LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(cpu_dev), is_swa);
++        const int il_phys = !is_looped ? il : (il < n_layer_all ? layer_phys(il) : n_layer_phys);
++        if (il_phys < i_gpu_start_phys || (il_phys - i_gpu_start_phys) >= act_gpu_layers_phys) {
++            LLAMA_LOG_DEBUG("load_tensors: layer %3d (phys %3d) assigned to device %s, is_swa = %d\n", il, il_phys, ggml_backend_dev_name(cpu_dev), is_swa);
+             return {cpu_dev, &pimpl->cpu_buft_list};
+         }
+-        const int layer_gpu = std::upper_bound(splits.begin(), splits.begin() + n_devices(), float(il - i_gpu_start)/act_gpu_layers) - splits.begin();
++        const int layer_gpu = std::upper_bound(splits.begin(), splits.begin() + n_devices(), float(il_phys - i_gpu_start_phys)/act_gpu_layers_phys) - splits.begin();
+         auto * dev = devices.at(layer_gpu).dev;
+-        LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(dev), is_swa);
++        LLAMA_LOG_DEBUG("load_tensors: layer %3d (phys %3d) assigned to device %s, is_swa = %d\n", il, il_phys, ggml_backend_dev_name(dev), is_swa);
+         return {dev, &pimpl->gpu_buft_list.at(dev)};
+     };
+ 
+diff --git a/src/llama-model.h b/src/llama-model.h
+index eae5c68..87f0019 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1083,6 +1083,10 @@ struct llama_model {
+     // optional, runs after the scale pass
+     virtual void post_arch_tensors(llama_model_loader &) {}
+ 
++    // physical layers stored in the file (looped archs expand these into more cache slots)
++    virtual int n_layer_phys() const { return hparams.n_layer_all; }
++    virtual int layer_phys(int il) const { return il; }
++
+ protected:
+     llama_model_params params;
+ 
+diff --git a/src/models/models.h b/src/models/models.h
+index b12642f..48d9d7b 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2505,7 +2505,7 @@ struct llama_model_inkling2 : public llama_model_base {
+     uint32_t graph_nodes_per_tensor() const override { return 32; }
+ 
+     // the layers stored in the file
+-    virtual int n_layer_phys() const { return hparams.n_layer(); }
++    int n_layer_phys() const override { return hparams.n_layer(); }
+ 
+     // message controllers of the q, k, v and ffn inputs of a looped layer (inkling2_loop)
+     enum { LOOP_CTRL_Q, LOOP_CTRL_K, LOOP_CTRL_V, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
+@@ -2562,7 +2562,7 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
+     void post_arch_tensors(llama_model_loader & ml) override;
+ 
+     int n_layer_phys() const override { return n_phys; }
+-    int layer_phys(int il) const;
++    int layer_phys(int il) const override;
+ 
+     int      n_phys     = 0;
+     uint32_t core_start = 0;

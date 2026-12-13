@@ -1,0 +1,19 @@
+diff --git a/src/kernels/cuda/fused_gr.cu b/src/kernels/cuda/fused_gr.cu
+index 576e5d67..8094a66a 100644
+--- a/src/kernels/cuda/fused_gr.cu
++++ b/src/kernels/cuda/fused_gr.cu
+@@ -2893,7 +2893,13 @@ void fused_gr_persist_init() {
+     st.tried = true;
+     cudaDeviceProp prop{};
+     cudaGetDeviceProperties(&prop, dev);
+-    if (prop.warpSize != 32) {
++    // gfx906 (wave64): every lane group the kernel reduces over is narrower than a wave - the 32-lane sums of phase A (the
++    // compat __shfl_xor_sync is width 32), the 16-lane row dots and the thread pairs (__shfl_xor with masks <= 16 stays in its
++    // 32-lane half of a 64-lane wave) - so it runs on wave64 as written.  The check below still decides per T (bounded
++    // against the default read; resident or not).  STRATA_HC_PERSIST_W64=0 keeps the old refusal.
++    static const bool w64 = [] { const char* v = std::getenv("STRATA_HC_PERSIST_W64"); return v == nullptr || std::atoi(v) != 0; }();
++    const bool w64_ok = prop.warpSize == 64 && w64 && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx906");
++    if (prop.warpSize != 32 && !w64_ok) {
+         std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1 is off here: the kernel is written for 32-lane waves "
+                              "(this card runs %d)\n", dev, prop.warpSize);
+         return;
